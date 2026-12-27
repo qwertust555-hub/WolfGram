@@ -1,0 +1,18 @@
+
+# Signing keys
+*.keystore
+*.jks
+
+# Android build files
+.gradle/
+build/
+*/build/
+local.properties
+.idea/
+*.iml
+
+# Local secrets and signing files
+*.keystore
+*.jks
+*.p12
+*.pfx
