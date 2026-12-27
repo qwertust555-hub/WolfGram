@@ -13,8 +13,12 @@ jobs:
     steps:
       - name: Get source
         uses: actions/checkout@v4
+
+      - name: Get Media module
+        uses: actions/checkout@v4
         with:
-          submodules: recursive
+          repository: Arseny271/media
+          path: TMessagesProj_Modules/media
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
