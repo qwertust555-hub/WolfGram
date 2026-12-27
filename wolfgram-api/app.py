@@ -21,7 +21,7 @@ BOT_USERNAME = "WolfGramShop_bot"
 app = FastAPI(
     title="WolfGram API",
     description="WolfGram registration API",
-    version="2.0.0",
+    version="2.0.1",
 )
 
 
@@ -69,8 +69,15 @@ def create_tables():
                 otp_hash VARCHAR(64),
                 expires_at TIMESTAMPTZ NOT NULL,
                 verified BOOLEAN DEFAULT FALSE,
+                link_used BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMPTZ DEFAULT NOW()
             )
+        """)
+
+        conn.execute("""
+            ALTER TABLE registration_sessions
+            ADD COLUMN IF NOT EXISTS link_used
+            BOOLEAN NOT NULL DEFAULT FALSE
         """)
 
         conn.execute("""
@@ -103,10 +110,7 @@ class TelegramLinkRequest(BaseModel):
 
 @app.get("/")
 def home():
-    return {
-        "service": "WolfGram API",
-        "status": "running"
-    }
+    return {"service": "WolfGram API", "status": "running"}
 
 
 @app.get("/health")
@@ -119,9 +123,7 @@ def database_status():
     try:
         with get_connection() as conn:
             conn.execute("SELECT 1")
-
         return {"database": "connected"}
-
     except Exception:
         logger.exception("Database connection failed")
         raise HTTPException(
@@ -138,14 +140,11 @@ def registration_start():
     with get_connection() as conn:
         conn.execute("""
             INSERT INTO registration_sessions
-            (id, start_token_hash, expires_at)
+                (id, start_token_hash, expires_at)
             VALUES (%s, %s, NOW() + INTERVAL '10 minutes')
         """, (session_id, hash_value(start_token)))
 
-    bot_url = (
-        f"https://t.me/{BOT_USERNAME}"
-        f"?start={start_token}"
-    )
+    bot_url = f"https://t.me/{BOT_USERNAME}?start={start_token}"
 
     return {
         "session_id": str(session_id),
@@ -162,10 +161,7 @@ def telegram_link(
     verify_internal_secret(x_wolfgram_secret)
 
     if data.telegram_id <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid Telegram ID"
-        )
+        raise HTTPException(status_code=400, detail="Invalid Telegram ID")
 
     token_hash = hash_value(data.start_token)
 
@@ -174,8 +170,10 @@ def telegram_link(
             SELECT id
             FROM registration_sessions
             WHERE start_token_hash = %s
+              AND link_used = FALSE
               AND telegram_id IS NULL
               AND expires_at > NOW()
+            FOR UPDATE
         """, (token_hash,)).fetchone()
 
         if not session:
@@ -208,12 +206,8 @@ def telegram_link(
             RETURNING current_number
         """, (country,)).fetchone()
 
-        number = counter["current_number"]
-
-        phone = f"{country}-WG-{number:08d}"
-
+        phone = f"{country}-WG-{counter['current_number']:08d}"
         code = f"{secrets.randbelow(1000000):06d}"
-        otp_hash = hash_value(code)
 
         conn.execute("""
             INSERT INTO wolfgram_numbers
@@ -226,13 +220,13 @@ def telegram_link(
             SET telegram_id = %s,
                 phone = %s,
                 otp_hash = %s,
-                start_token_hash = '',
+                link_used = TRUE,
                 expires_at = NOW() + INTERVAL '5 minutes'
             WHERE id = %s
         """, (
             data.telegram_id,
             phone,
-            otp_hash,
+            hash_value(code),
             session["id"]
         ))
 
@@ -246,16 +240,14 @@ def telegram_link(
 @app.post("/registration/verify")
 def registration_verify(data: VerifyRequest):
     if len(data.code) != 6 or not data.code.isdigit():
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid code"
-        )
+        raise HTTPException(status_code=400, detail="Invalid code")
 
     with get_connection() as conn:
         session = conn.execute("""
             SELECT id, phone, otp_hash
             FROM registration_sessions
             WHERE id = %s
+              AND telegram_id IS NOT NULL
               AND verified = FALSE
               AND expires_at > NOW()
         """, (data.session_id,)).fetchone()
