@@ -20,8 +20,14 @@ jobs:
           repository: Arseny271/media
           path: TMessagesProj_Modules/media
 
+      - name: Get JLatexMath module
+        uses: actions/checkout@v4
+        with:
+          repository: dkaraush/jlatexmath-android
+          path: TMessagesProj_Modules/jlatexmath
+
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: temurin
