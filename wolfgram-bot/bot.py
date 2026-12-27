@@ -2,6 +2,7 @@
 import os
 import logging
 
+import httpx
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -10,11 +11,14 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("wolfgram-bot")
 
 BOT_TOKEN = os.getenv("WOLFGRAM_BOT_TOKEN")
 WEBHOOK_PATH = os.getenv("WOLFGRAM_WEBHOOK_PATH")
 WEBHOOK_SECRET = os.getenv("WOLFGRAM_WEBHOOK_SECRET")
+API_URL = os.getenv("WOLFGRAM_API_URL", "").rstrip("/")
+INTERNAL_SECRET = os.getenv("WOLFGRAM_INTERNAL_SECRET")
+
 PORT = int(os.getenv("PORT", "10000"))
 EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
@@ -22,14 +26,78 @@ EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
-    await update.message.reply_text(
-        f"🐺 Добро пожаловать в WolfGram, {user.first_name}!\n\n"
-        "Здесь будет управление твоим аккаунтом WolfGram.\n\n"
-        "📱 Получение виртуального номера\n"
-        "🔐 Подтверждение входа\n"
-        "🛒 Магазин номеров\n\n"
-        "WolfGram только начинает работу!"
-    )
+    if not context.args:
+        await update.message.reply_text(
+            f"🐺 Добро пожаловать в WolfGram, {user.first_name}!\n\n"
+            "Здесь проходит подтверждение регистрации WolfGram.\n\n"
+            "Чтобы зарегистрироваться, начни процесс в приложении "
+            "WolfGram и перейди по полученной ссылке."
+        )
+        return
+
+    start_token = context.args[0]
+
+    if len(start_token) > 200:
+        await update.message.reply_text(
+            "❌ Недействительная регистрационная ссылка."
+        )
+        return
+
+    if not API_URL or not INTERNAL_SECRET:
+        logger.error("API settings are missing")
+        await update.message.reply_text(
+            "⚠️ Сервер временно недоступен. Попробуй позже."
+        )
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(
+                f"{API_URL}/internal/telegram/link",
+                headers={
+                    "X-Wolfgram-Secret": INTERNAL_SECRET
+                },
+                json={
+                    "start_token": start_token,
+                    "telegram_id": user.id
+                }
+            )
+
+        if response.status_code == 400:
+            await update.message.reply_text(
+                "❌ Ссылка устарела или недействительна. "
+                "Начни регистрацию заново в WolfGram."
+            )
+            return
+
+        if response.status_code == 409:
+            await update.message.reply_text(
+                "⚠️ Этот Telegram-аккаунт уже зарегистрирован."
+            )
+            return
+
+        response.raise_for_status()
+        result = response.json()
+
+        await update.message.reply_text(
+            "🐺 Регистрация WolfGram началась!\n\n"
+            f"📱 Твой виртуальный номер: {result['phone']}\n\n"
+            f"🔐 Код подтверждения: {result['code']}\n\n"
+            "Введи этот код в приложении WolfGram.\n"
+            "⏳ Код действителен 5 минут."
+        )
+
+    except httpx.HTTPStatusError:
+        logger.exception("WolfGram API returned an error")
+        await update.message.reply_text(
+            "⚠️ Не удалось начать регистрацию. Попробуй позже."
+        )
+
+    except Exception:
+        logger.exception("Could not contact WolfGram API")
+        await update.message.reply_text(
+            "⚠️ Сервер временно недоступен. Попробуй позже."
+        )
 
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -39,14 +107,19 @@ async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if not all([BOT_TOKEN, WEBHOOK_PATH, WEBHOOK_SECRET, EXTERNAL_URL]):
-        raise RuntimeError("Не заданы обязательные переменные окружения")
+    required = [
+        BOT_TOKEN,
+        WEBHOOK_PATH,
+        WEBHOOK_SECRET,
+        EXTERNAL_URL,
+        API_URL,
+        INTERNAL_SECRET,
+    ]
 
-    if not WEBHOOK_SECRET.replace("_", "").replace("-", "").isalnum():
-        raise RuntimeError("Неверный формат WOLFGRAM_WEBHOOK_SECRET")
-
-    if not 1 <= len(WEBHOOK_SECRET) <= 256:
-        raise RuntimeError("Неверная длина WOLFGRAM_WEBHOOK_SECRET")
+    if not all(required):
+        raise RuntimeError(
+            "Не заданы обязательные переменные окружения"
+        )
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -59,7 +132,7 @@ def main():
         listen="0.0.0.0",
         port=PORT,
         url_path=WEBHOOK_PATH,
-        webhook_url=f"{EXTERNAL_URL.rstrip('/')}/{WEBHOOK_PATH}",
+        webhook_url=f"{EXTERNAL_URL}/{WEBHOOK_PATH}",
         secret_token=WEBHOOK_SECRET,
         drop_pending_updates=True,
     )
