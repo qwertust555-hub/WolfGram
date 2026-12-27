@@ -17,9 +17,7 @@ jobs:
       - name: Get all Telegram submodules
         run: |
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/TelegramMessenger/Telegram-Android.git /tmp/telegram-upstream
-
           git -C /tmp/telegram-upstream config -f .gitmodules --get-regexp 'path$' | awk '{print $2}' > /tmp/submodules.txt
-
           while IFS= read -r path; do
             if [ -d "/tmp/telegram-upstream/$path" ]; then
               mkdir -p "$(dirname "$path")"
@@ -45,10 +43,10 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
-      - name: Build WolfGram APK
+      - name: Build WolfGram Debug APK
         run: |
           chmod +x gradlew
-          ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone --stacktrace
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatDebug --stacktrace
 
       - name: Save APK
         uses: actions/upload-artifact@v4
