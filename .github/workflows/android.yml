@@ -27,6 +27,12 @@ jobs:
             fi
           done < /tmp/submodules.txt
 
+      - name: Add test signing key
+        run: |
+          mkdir -p TMessagesProj/config
+          cp /tmp/telegram-upstream/TMessagesProj/config/release.keystore TMessagesProj/config/release.keystore
+          test -f TMessagesProj/config/release.keystore
+
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
