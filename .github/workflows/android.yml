@@ -14,11 +14,13 @@ jobs:
       - name: Get source
         uses: actions/checkout@v4
 
-      - name: Get Media module
-        uses: actions/checkout@v4
-        with:
-          repository: Arseny271/media
-          path: TMessagesProj_Modules/media
+      - name: Get pinned Media module
+        run: |
+          git clone --depth 1 https://github.com/TelegramMessenger/Telegram-Android.git /tmp/telegram-upstream
+          git -C /tmp/telegram-upstream submodule update --init --recursive --depth 1 TMessagesProj_Modules/media
+          rm -rf TMessagesProj_Modules/media
+          mkdir -p TMessagesProj_Modules
+          cp -a /tmp/telegram-upstream/TMessagesProj_Modules/media TMessagesProj_Modules/media
 
       - name: Get JLatexMath module
         uses: actions/checkout@v4
