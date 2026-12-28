@@ -195,6 +195,45 @@ def issue_number(
         )
 
 
+
+@app.get("/internal/numbers/my")
+def my_number(
+    telegram_id: int,
+    x_wolfgram_secret: str = Header(default="")
+):
+    verify_secret(x_wolfgram_secret)
+
+    if telegram_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Telegram ID"
+        )
+
+    try:
+        with get_connection() as conn:
+            result = conn.execute("""
+                SELECT phone, country
+                FROM wolfgram_numbers
+                WHERE telegram_id = %s
+            """, (telegram_id,)).fetchone()
+
+        if not result:
+            return {"status": "not_found"}
+
+        return {
+            "status": "found",
+            "phone": result["phone"],
+            "country": result["country"]
+        }
+
+    except Exception:
+        logger.exception("Could not retrieve WolfGram number")
+        raise HTTPException(
+            status_code=503,
+            detail="Database unavailable"
+        )
+
+
 @app.get("/numbers/count")
 def numbers_count():
     try:
