@@ -525,3 +525,277 @@ def numbers_count():
             status_code=503,
             detail="Database unavailable",
         )
+
+
+# ==============================
+# WOLFGRAM STORE
+# ==============================
+
+from fastapi import Body
+from typing import Optional
+
+
+STORE_PRODUCTS = {
+    "888_long": {
+        "name": "Длинный номер +888",
+        "price": 25,
+    },
+    "888_short": {
+        "name": "Короткий номер +888",
+        "price": 40,
+    },
+    "number_1": {
+        "name": "Номер +1 (США)",
+        "price": 8,
+    },
+    "skam": {
+        "name": "Метка SKAM",
+        "price": 15,
+    },
+    "major": {
+        "name": "Метка MAJOR",
+        "price": 25,
+    },
+    "custom_7": {
+        "name": "Свой номер +7",
+        "price": 25,
+    },
+    "custom_380": {
+        "name": "Свой номер +380",
+        "price": 25,
+    },
+}
+
+
+class StoreOrderRequest(BaseModel):
+    telegram_id: int
+    product_code: str
+    custom_phone: Optional[str] = None
+
+
+class StorePaymentRequest(BaseModel):
+    order_id: int
+    telegram_payment_charge_id: str
+
+
+def create_store_tables():
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS wolfgram_store_orders (
+                id BIGSERIAL PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                product_code VARCHAR(50) NOT NULL,
+                product_name VARCHAR(100) NOT NULL,
+                price INTEGER NOT NULL,
+                custom_phone VARCHAR(40),
+                status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                telegram_payment_charge_id VARCHAR(255) UNIQUE,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                paid_at TIMESTAMPTZ
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS wolfgram_store_profiles (
+                telegram_id BIGINT PRIMARY KEY,
+                skam BOOLEAN NOT NULL DEFAULT FALSE,
+                major BOOLEAN NOT NULL DEFAULT FALSE
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS wolfgram_store_numbers (
+                id BIGSERIAL PRIMARY KEY,
+                phone VARCHAR(40) UNIQUE NOT NULL,
+                telegram_id BIGINT NOT NULL,
+                product_code VARCHAR(50) NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+
+@app.on_event("startup")
+def initialize_store():
+    if DATABASE_URL:
+        create_store_tables()
+        logger.info("WolfGram store initialized")
+
+
+@app.get("/store/products")
+def store_products():
+    return {
+        "products": [
+            {
+                "code": code,
+                "name": item["name"],
+                "price": item["price"],
+                "currency": "XTR",
+            }
+            for code, item in STORE_PRODUCTS.items()
+        ]
+    }
+
+
+@app.post("/internal/store/orders")
+def create_store_order(
+    data: StoreOrderRequest,
+    x_wolfgram_secret: str = Header(default=""),
+):
+    verify_secret(x_wolfgram_secret)
+
+    if data.telegram_id <= 0:
+        raise HTTPException(400, "Invalid Telegram ID")
+
+    product = STORE_PRODUCTS.get(data.product_code)
+
+    if not product:
+        raise HTTPException(400, "Unknown product")
+
+    custom_phone = None
+
+    if data.product_code in ("custom_7", "custom_380"):
+        custom_phone = (data.custom_phone or "").strip()
+
+        if not custom_phone.startswith(
+            "+7" if data.product_code == "custom_7" else "+380"
+        ):
+            raise HTTPException(400, "Invalid phone prefix")
+
+        digits = custom_phone[1:]
+
+        if not digits.isdigit() or not 8 <= len(digits) <= 15:
+            raise HTTPException(400, "Invalid phone format")
+
+        with get_connection() as conn:
+            exists = conn.execute("""
+                SELECT 1 FROM wolfgram_numbers
+                WHERE phone = %s
+                UNION
+                SELECT 1 FROM wolfgram_store_numbers
+                WHERE phone = %s
+            """, (custom_phone, custom_phone)).fetchone()
+
+        if exists:
+            raise HTTPException(409, "Number already occupied")
+
+    try:
+        with get_connection() as conn:
+            order = conn.execute("""
+                INSERT INTO wolfgram_store_orders
+                    (telegram_id, product_code, product_name,
+                     price, custom_phone)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
+            """, (
+                data.telegram_id,
+                data.product_code,
+                product["name"],
+                product["price"],
+                custom_phone,
+            )).fetchone()
+
+        return {
+            "status": "created",
+            "order_id": order["id"],
+            "product": product["name"],
+            "price": product["price"],
+            "currency": "XTR",
+        }
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Store order creation failed")
+        raise HTTPException(503, "Could not create order")
+
+
+@app.post("/internal/store/confirm-payment")
+def confirm_store_payment(
+    data: StorePaymentRequest,
+    x_wolfgram_secret: str = Header(default=""),
+):
+    verify_secret(x_wolfgram_secret)
+
+    if not data.telegram_payment_charge_id:
+        raise HTTPException(400, "Missing payment ID")
+
+    try:
+        with get_connection() as conn:
+            order = conn.execute("""
+                SELECT *
+                FROM wolfgram_store_orders
+                WHERE id = %s
+                FOR UPDATE
+            """, (data.order_id,)).fetchone()
+
+            if not order:
+                raise HTTPException(404, "Order not found")
+
+            if order["status"] == "paid":
+                return {"status": "already_paid"}
+
+            if order["status"] != "pending":
+                raise HTTPException(400, "Invalid order status")
+
+            conn.execute("""
+                UPDATE wolfgram_store_orders
+                SET status = 'paid',
+                    telegram_payment_charge_id = %s,
+                    paid_at = NOW()
+                WHERE id = %s
+            """, (
+                data.telegram_payment_charge_id,
+                data.order_id,
+            ))
+
+            if order["product_code"] == "skam":
+                conn.execute("""
+                    INSERT INTO wolfgram_store_profiles
+                        (telegram_id, skam)
+                    VALUES (%s, TRUE)
+                    ON CONFLICT (telegram_id)
+                    DO UPDATE SET skam = TRUE
+                """, (order["telegram_id"],))
+
+            elif order["product_code"] == "major":
+                conn.execute("""
+                    INSERT INTO wolfgram_store_profiles
+                        (telegram_id, major)
+                    VALUES (%s, TRUE)
+                    ON CONFLICT (telegram_id)
+                    DO UPDATE SET major = TRUE
+                """, (order["telegram_id"],))
+
+        return {
+            "status": "paid",
+            "product": order["product_name"],
+        }
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Store payment confirmation failed")
+        raise HTTPException(503, "Could not confirm payment")
+
+
+@app.get("/internal/store/profile")
+def store_profile(
+    telegram_id: int,
+    x_wolfgram_secret: str = Header(default=""),
+):
+    verify_secret(x_wolfgram_secret)
+
+    with get_connection() as conn:
+        profile = conn.execute("""
+            SELECT skam, major
+            FROM wolfgram_store_profiles
+            WHERE telegram_id = %s
+        """, (telegram_id,)).fetchone()
+
+    if not profile:
+        return {"skam": False, "major": False}
+
+    return {
+        "skam": profile["skam"],
+        "major": profile["major"],
+    }
