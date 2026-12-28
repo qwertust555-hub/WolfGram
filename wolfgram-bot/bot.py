@@ -8,12 +8,14 @@ from telegram import (
     ReplyKeyboardMarkup,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
 )
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
+    PreCheckoutQueryHandler,
     ContextTypes,
     filters,
 )
@@ -33,7 +35,6 @@ INTERNAL_SECRET = os.getenv("WOLFGRAM_INTERNAL_SECRET")
 PORT = int(os.getenv("PORT", "10000"))
 EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
-
 STORE_PRODUCTS = {
     "888_long": ("📱 Длинный номер +888", 25),
     "888_short": ("📱 Короткий номер +888", 40),
@@ -50,7 +51,6 @@ def make_menu(has_number=False):
         "📱 Мои номера" if has_number
         else "📱 Получить номер"
     )
-
     return ReplyKeyboardMarkup(
         [
             [number_button],
@@ -62,7 +62,6 @@ def make_menu(has_number=False):
 
 def store_keyboard():
     buttons = []
-
     for code, (name, price) in STORE_PRODUCTS.items():
         buttons.append([
             InlineKeyboardButton(
@@ -70,38 +69,51 @@ def store_keyboard():
                 callback_data=f"store:{code}"
             )
         ])
-
     return InlineKeyboardMarkup(buttons)
 
 
-async def api_my_number(telegram_id):
-    async with httpx.AsyncClient(timeout=15) as client:
+async def api_get(path, telegram_id):
+    async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get(
-            f"{API_URL}/internal/numbers/my",
+            f"{API_URL}{path}",
             headers={"X-Wolfgram-Secret": INTERNAL_SECRET},
             params={"telegram_id": telegram_id},
         )
-
     response.raise_for_status()
     return response.json()
+
+
+async def api_post(path, data):
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            f"{API_URL}{path}",
+            headers={"X-Wolfgram-Secret": INTERNAL_SECRET},
+            json=data,
+        )
+    response.raise_for_status()
+    return response.json()
+
+
+async def api_my_number(telegram_id):
+    return await api_get(
+        "/internal/numbers/my",
+        telegram_id,
+    )
 
 
 async def api_issue_number(telegram_id, country):
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.post(
-            f"{API_URL}/internal/numbers/issue",
-            headers={"X-Wolfgram-Secret": INTERNAL_SECRET},
-            json={
-                "telegram_id": telegram_id,
-                "country": country,
-            },
-        )
-
-    response.raise_for_status()
-    return response.json()
+    return await api_post(
+        "/internal/numbers/issue",
+        {
+            "telegram_id": telegram_id,
+            "country": country,
+        },
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_custom_product", None)
+
     try:
         result = await api_my_number(update.effective_user.id)
         has_number = result.get("status") == "found"
@@ -111,10 +123,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Выбери нужный раздел:",
             reply_markup=make_menu(has_number),
         )
-
     except Exception:
         logger.exception("Could not check user's number")
-
         await update.message.reply_text(
             "🐺 Добро пожаловать в WolfGram!\n\n"
             "Сервер временно недоступен. Попробуй позже.",
@@ -148,7 +158,7 @@ async def get_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except Exception:
-        logger.exception("Could not check number before issuing")
+        logger.exception("Could not check number")
         await update.message.reply_text(
             "⚠️ Сервер временно недоступен. Попробуй позже."
         )
@@ -173,7 +183,7 @@ async def my_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except Exception:
-        logger.exception("Could not retrieve user's number")
+        logger.exception("Could not retrieve number")
         await update.message.reply_text(
             "⚠️ Не удалось загрузить номер. Попробуй позже."
         )
@@ -209,25 +219,66 @@ async def country_selected(
             reply_markup=make_menu(True),
         )
 
-    except httpx.HTTPStatusError as error:
-        logger.error("WolfGram API error: HTTP %s", error.response.status_code)
+    except Exception:
+        logger.exception("Could not issue number")
         await query.message.reply_text(
             "⚠️ Не удалось получить номер. Попробуй позже."
         )
 
-    except Exception:
-        logger.exception("Could not issue WolfGram number")
-        await query.message.reply_text(
-            "⚠️ Сервер временно недоступен. Попробуй позже."
-        )
-
 
 async def open_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_custom_product", None)
+
     await update.message.reply_text(
         "🐺 МАГАЗИН WOLFGRAM\n\n"
         "Выбери товар:\n\n"
-        "⭐ Оплата будет через Telegram Stars.",
+        "⭐ Оплата через Telegram Stars.",
         reply_markup=store_keyboard(),
+    )
+
+
+async def create_invoice(
+    chat_id,
+    telegram_id,
+    product_code,
+    context,
+    custom_phone=None,
+):
+    name, price = STORE_PRODUCTS[product_code]
+
+    order_data = {
+        "telegram_id": telegram_id,
+        "product_code": product_code,
+    }
+
+    if custom_phone:
+        order_data["custom_phone"] = custom_phone
+
+    order = await api_post(
+        "/internal/store/orders",
+        order_data,
+    )
+
+    order_id = order["order_id"]
+
+    payload = f"wg:{order_id}:{telegram_id}:{product_code}"
+
+    await context.bot.send_invoice(
+        chat_id=chat_id,
+        title=name[:32],
+        description=(
+            "Покупка внутреннего товара WolfGram. "
+            "Оплата Telegram Stars."
+        ),
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label=name,
+                amount=price,
+            )
+        ],
     )
 
 
@@ -247,39 +298,218 @@ async def store_item(
 
     name, price = product
 
-    await query.edit_message_text(
-        f"{name}\n\n"
-        f"Цена: {price} ⭐\n\n"
-        "🐺 Товар добавлен в каталог WolfGram.\n"
-        "Покупка и выдача товара будут доступны после подключения оплаты.",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "⬅️ Назад в магазин",
-                    callback_data="store:back"
-                )
-            ]
-        ]),
-    )
+    if code in ("custom_7", "custom_380"):
+        context.user_data["waiting_custom_product"] = code
+
+        prefix = "+7" if code == "custom_7" else "+380"
+
+        await query.edit_message_text(
+            f"{name}\n\n"
+            f"Введи желаемый номер, начиная с {prefix}.\n\n"
+            "Это будет внутренний идентификатор WolfGram."
+        )
+        return
+
+    try:
+        await query.edit_message_text(
+            f"{name}\n\n"
+            f"Цена: {price} ⭐\n\n"
+            "Сейчас создаю счёт на оплату..."
+        )
+
+        await create_invoice(
+            query.message.chat_id,
+            query.from_user.id,
+            code,
+            context,
+        )
+
+    except Exception:
+        logger.exception("Could not create store invoice")
+        await query.message.reply_text(
+            "⚠️ Не удалось создать счёт. Попробуй позже."
+        )
 
 
-async def store_back(
+async def custom_number_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    query = update.callback_query
-    await query.answer()
+    code = context.user_data.get("waiting_custom_product")
 
-    await query.edit_message_text(
-        "🐺 МАГАЗИН WOLFGRAM\n\nВыбери товар:",
-        reply_markup=store_keyboard(),
-    )
+    if not code:
+        return False
+
+    phone = update.message.text.strip()
+    prefix = "+7" if code == "custom_7" else "+380"
+    expected_length = 12 if prefix == "+7" else 13
+
+    if (
+        not phone.startswith(prefix)
+        or not phone[1:].isdigit()
+        or len(phone) != expected_length
+    ):
+        await update.message.reply_text(
+            f"❌ Неверный формат.\n"
+            f"Введи номер с префиксом {prefix} и нужным количеством цифр."
+        )
+        return True
+
+    context.user_data.pop("waiting_custom_product", None)
+
+    try:
+        await create_invoice(
+            update.effective_chat.id,
+            update.effective_user.id,
+            code,
+            context,
+            custom_phone=phone,
+        )
+
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 409:
+            await update.message.reply_text(
+                "❌ Этот номер уже занят в WolfGram. "
+                "Попробуй другой."
+            )
+        else:
+            logger.exception("Custom number order failed")
+            await update.message.reply_text(
+                "⚠️ Не удалось создать заказ. Попробуй позже."
+            )
+
+    except Exception:
+        logger.exception("Custom number invoice failed")
+        await update.message.reply_text(
+            "⚠️ Не удалось создать счёт. Попробуй позже."
+        )
+
+    return True
+
+
+async def precheckout(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.pre_checkout_query
+
+    try:
+        parts = query.invoice_payload.split(":")
+
+        if len(parts) != 4 or parts[0] != "wg":
+            await query.answer(
+                ok=False,
+                error_message="Неверный заказ. Создай новый счёт.",
+            )
+            return
+
+        order_id = int(parts[1])
+        owner_id = int(parts[2])
+        product_code = parts[3]
+
+        product = STORE_PRODUCTS.get(product_code)
+
+        valid = (
+            product is not None
+            and owner_id == query.from_user.id
+            and query.currency == "XTR"
+            and query.total_amount == product[1]
+            and order_id > 0
+        )
+
+        if not valid:
+            await query.answer(
+                ok=False,
+                error_message="Данные оплаты не совпадают с заказом.",
+            )
+            return
+
+        await query.answer(ok=True)
+
+    except Exception:
+        logger.exception("Pre-checkout validation failed")
+        await query.answer(
+            ok=False,
+            error_message="Не удалось проверить заказ. Попробуй снова.",
+        )
+
+
+async def successful_payment(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    payment = update.message.successful_payment
+    telegram_id = update.effective_user.id
+
+    try:
+        parts = payment.invoice_payload.split(":")
+
+        if len(parts) != 4 or parts[0] != "wg":
+            raise ValueError("Invalid payment payload")
+
+        order_id = int(parts[1])
+        owner_id = int(parts[2])
+        product_code = parts[3]
+
+        product = STORE_PRODUCTS.get(product_code)
+
+        if (
+            owner_id != telegram_id
+            or product is None
+            or payment.currency != "XTR"
+            or payment.total_amount != product[1]
+        ):
+            raise ValueError("Payment data mismatch")
+
+        result = await api_post(
+            "/internal/store/confirm-payment",
+            {
+                "order_id": order_id,
+                "telegram_id": telegram_id,
+                "currency": payment.currency,
+                "total_amount": payment.total_amount,
+                "telegram_payment_charge_id":
+                    payment.telegram_payment_charge_id,
+            },
+        )
+
+        name = product[0]
+        phone = result.get("phone")
+
+        if phone:
+            message = (
+                "🎉 ОПЛАТА УСПЕШНА!\n\n"
+                f"Товар: {name}\n\n"
+                f"📱 Твой номер WolfGram:\n{phone}\n\n"
+                "Номер закреплён за твоим аккаунтом."
+            )
+        else:
+            message = (
+                "🎉 ОПЛАТА УСПЕШНА!\n\n"
+                f"Товар: {name}\n\n"
+                "Покупка закреплена за твоим Telegram ID."
+            )
+
+        await update.message.reply_text(message)
+
+    except Exception:
+        logger.exception("Payment delivery failed")
+
+        await update.message.reply_text(
+            "✅ Telegram подтвердил оплату.\n\n"
+            "⚠️ Автоматическая выдача временно задерживается. "
+            "Не оплачивай заказ повторно. "
+            "Сохрани это сообщение — покупку нужно будет восстановить."
+        )
 
 
 async def handle_menu(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
+    if await custom_number_message(update, context):
+        return
+
     message = update.message.text
 
     if message == "📱 Получить номер":
@@ -332,22 +562,26 @@ def main():
 
     app.add_handler(
         CallbackQueryHandler(
-            store_back,
-            pattern=r"^store:back$"
-        )
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(
             store_item,
             pattern=r"^store:(888_long|888_short|number_1|skam|major|custom_7|custom_380)$"
         )
     )
 
     app.add_handler(
+        PreCheckoutQueryHandler(precheckout)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.SUCCESSFUL_PAYMENT,
+            successful_payment,
+        )
+    )
+
+    app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            handle_menu
+            handle_menu,
         )
     )
 
