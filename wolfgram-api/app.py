@@ -372,35 +372,7 @@ def request_login_code(data: LoginRequest):
         try:
             send_telegram_message(
                 telegram_id,
-                "🐺 WolfGram\n\n"
-                f"Твой код входа: {code}\n\n"
-                "Код действует 5 минут.\n"
-                "Никому не сообщай его.",
-            )
-
-        except Exception:
-            logger.exception("Could not deliver login code")
-
-            with get_connection() as conn:
-                conn.execute("""
-                    DELETE FROM wolfgram_otp
-                    WHERE phone = %s AND code_hash = %s
-                """, (phone, code_hash))
-
-        return {
-            "status": "accepted",
-            "message": "If the account exists, a code will be sent.",
-        }
-
-    except Exception:
-        logger.exception("Login code request failed")
-        raise HTTPException(
-            status_code=503,
-            detail="Could not process login request",
-        )
-
-
-@app.post("/auth/verify-code")
+                @app.post("/auth/verify-code")
 def verify_login_code(data: VerifyCodeRequest):
     phone = data.phone.strip()
     code = data.code.strip()
@@ -417,6 +389,9 @@ def verify_login_code(data: VerifyCodeRequest):
             detail="Invalid code",
         )
 
+    error = None
+    session_token = None
+
     try:
         with get_connection() as conn:
             challenge = conn.execute("""
@@ -427,53 +402,78 @@ def verify_login_code(data: VerifyCodeRequest):
             """, (phone,)).fetchone()
 
             if not challenge:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid or expired code",
-                )
+                error = "Invalid or expired code"
 
-            if challenge["expires_at"] <= conn.execute(
+            elif challenge["expires_at"] <= conn.execute(
                 "SELECT NOW() AS current_time"
             ).fetchone()["current_time"]:
                 conn.execute("""
                     DELETE FROM wolfgram_otp
                     WHERE phone = %s
                 """, (phone,))
+                error = "Invalid or expired code"
 
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid or expired code",
-                )
-
-            if challenge["attempts"] >= OTP_MAX_ATTEMPTS:
+            elif challenge["attempts"] >= OTP_MAX_ATTEMPTS:
                 conn.execute("""
                     DELETE FROM wolfgram_otp
                     WHERE phone = %s
                 """, (phone,))
+                error = "Too many attempts"
 
-                raise HTTPException(
-                    status_code=400,
-                    detail="Too many attempts",
-                )
-
-            expected_hash = make_code_hash(phone, code)
-
-            if not hmac.compare_digest(
+            elif not hmac.compare_digest(
                 challenge["code_hash"],
-                expected_hash,
+                make_code_hash(phone, code),
             ):
                 conn.execute("""
                     UPDATE wolfgram_otp
                     SET attempts = attempts + 1
                     WHERE phone = %s
                 """, (phone,))
+                error = "Invalid or expired code"
 
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid or expired code",
-                )
+            else:
+                conn.execute("""
+                    DELETE FROM wolfgram_otp
+                    WHERE phone = %s
+                """, (phone,))
 
-            conn.execute("""
+                session_token = secrets.token_urlsafe(32)
+
+                token_hash = hashlib.sha256(
+                    session_token.encode("utf-8")
+                ).hexdigest()
+
+                conn.execute("""
+                    INSERT INTO wolfgram_sessions
+                        (phone, token_hash, expires_at)
+                    VALUES (
+                        %s,
+                        %s,
+                        NOW() + INTERVAL '30 days'
+                    )
+                """, (phone, token_hash))
+
+        if error:
+            raise HTTPException(
+                status_code=400,
+                detail=error,
+            )
+
+        return {
+            "status": "authenticated",
+            "session_token": session_token,
+            "expires_in": SESSION_LIFETIME_DAYS * 86400,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Code verification failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not verify code",
+        )            conn.execute("""
                 DELETE FROM wolfgram_otp
                 WHERE phone = %s
             """, (phone,))
