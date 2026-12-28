@@ -347,7 +347,7 @@ def request_login_code(data: LoginRequest):
                 }
 
             code = f"{secrets.randbelow(1000000):06d}"
-            code_hash = make_code_hash(phone, code)
+                        code_hash = make_code_hash(phone, code)
 
             conn.execute("""
                 INSERT INTO wolfgram_otp
@@ -372,7 +372,31 @@ def request_login_code(data: LoginRequest):
         try:
             send_telegram_message(
                 telegram_id,
-                @app.post("/auth/verify-code")
+                f"🐺 WolfGram\n\nТвой код входа: {code}\n\nКод действует 5 минут."
+            )
+        except Exception:
+            logger.exception("Could not send login code")
+            raise HTTPException(
+                status_code=503,
+                detail="Could not send login code",
+            )
+
+        return {
+            "status": "code_sent",
+            "message": "Login code sent to Telegram",
+        }
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not create login code")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not create login code",
+        )
+
+
+@app.post("/auth/verify-code")
 def verify_login_code(data: VerifyCodeRequest):
     phone = data.phone.strip()
     code = data.code.strip()
