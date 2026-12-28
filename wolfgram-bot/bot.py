@@ -33,35 +33,139 @@ INTERNAL_SECRET = os.getenv("WOLFGRAM_INTERNAL_SECRET")
 PORT = int(os.getenv("PORT", "10000"))
 EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
-MENU = ReplyKeyboardMarkup(
-    [
-        ["📱 Получить номер"],
-        ["🛒 Магазин", "⚙️ Настройки"],
-    ],
-    resize_keyboard=True,
-)
+
+def make_menu(has_number=False):
+    number_button = (
+        "📱 Мои номера" if has_number
+        else "📱 Получить номер"
+    )
+
+    return ReplyKeyboardMarkup(
+        [
+            [number_button],
+            ["🛒 Магазин", "⚙️ Настройки"],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def api_my_number(telegram_id):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            f"{API_URL}/internal/numbers/my",
+            headers={
+                "X-Wolfgram-Secret": INTERNAL_SECRET
+            },
+            params={
+                "telegram_id": telegram_id
+            },
+        )
+
+    response.raise_for_status()
+    return response.json()
+
+
+async def api_issue_number(telegram_id, country):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            f"{API_URL}/internal/numbers/issue",
+            headers={
+                "X-Wolfgram-Secret": INTERNAL_SECRET
+            },
+            json={
+                "telegram_id": telegram_id,
+                "country": country,
+            },
+        )
+
+    response.raise_for_status()
+    return response.json()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🐺 Добро пожаловать в WolfGram!\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=MENU,
-    )
+    try:
+        result = await api_my_number(update.effective_user.id)
+        has_number = result.get("status") == "found"
+
+        await update.message.reply_text(
+            "🐺 Добро пожаловать в WolfGram!\n\n"
+            "Выбери нужный раздел:",
+            reply_markup=make_menu(has_number),
+        )
+
+    except Exception:
+        logger.exception("Could not check user's number")
+
+        await update.message.reply_text(
+            "🐺 Добро пожаловать в WolfGram!\n\n"
+            "Сервер временно недоступен. Попробуй позже.",
+            reply_markup=make_menu(False),
+        )
 
 
 async def get_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🇷🇺 +7", callback_data="country:+7"),
-            InlineKeyboardButton("🇺🇦 +380", callback_data="country:+380"),
-        ]
-    ])
+    try:
+        result = await api_my_number(update.effective_user.id)
 
-    await update.message.reply_text(
-        "Выбери префикс своего номера WolfGram:",
-        reply_markup=keyboard,
-    )
+        if result.get("status") == "found":
+            await update.message.reply_text(
+                f"📱 Твой номер WolfGram:\n\n"
+                f"{result['phone']}\n\n"
+                "Новый номер получить нельзя.",
+                reply_markup=make_menu(True),
+            )
+            return
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🇷🇺 +7",
+                    callback_data="country:+7"
+                ),
+                InlineKeyboardButton(
+                    "🇺🇦 +380",
+                    callback_data="country:+380"
+                ),
+            ]
+        ])
+
+        await update.message.reply_text(
+            "Выбери префикс своего номера WolfGram:",
+            reply_markup=keyboard,
+        )
+
+    except Exception:
+        logger.exception("Could not check number before issuing")
+
+        await update.message.reply_text(
+            "⚠️ Сервер временно недоступен. Попробуй позже."
+        )
+
+
+async def my_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        result = await api_my_number(update.effective_user.id)
+
+        if result.get("status") != "found":
+            await update.message.reply_text(
+                "У тебя пока нет номера WolfGram.",
+                reply_markup=make_menu(False),
+            )
+            return
+
+        await update.message.reply_text(
+            "🐺 Твой номер WolfGram:\n\n"
+            f"📱 {result['phone']}\n\n"
+            "Это твой постоянный внутренний номер.",
+            reply_markup=make_menu(True),
+        )
+
+    except Exception:
+        logger.exception("Could not retrieve user's number")
+
+        await update.message.reply_text(
+            "⚠️ Не удалось загрузить номер. Попробуй позже."
+        )
 
 
 async def country_selected(
@@ -78,28 +182,8 @@ async def country_selected(
         await query.edit_message_text("❌ Неверный префикс.")
         return
 
-    if not API_URL or not INTERNAL_SECRET:
-        logger.error("API settings are missing")
-        await query.edit_message_text(
-            "⚠️ Сервер временно недоступен. Попробуй позже."
-        )
-        return
-
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.post(
-                f"{API_URL}/internal/numbers/issue",
-                headers={
-                    "X-Wolfgram-Secret": INTERNAL_SECRET
-                },
-                json={
-                    "telegram_id": telegram_id,
-                    "country": country,
-                },
-            )
-
-        response.raise_for_status()
-        result = response.json()
+        result = await api_issue_number(telegram_id, country)
 
         phone = result["phone"]
 
@@ -107,8 +191,12 @@ async def country_selected(
             "🐺 Твой номер WolfGram:\n\n"
             f"📱 {phone}\n\n"
             "Это внутренний идентификатор WolfGram, "
-            "а не настоящий телефонный номер.\n\n"
-            "Сохрани его — он понадобится для входа в WolfGram."
+            "а не настоящий телефонный номер."
+        )
+
+        await query.message.reply_text(
+            "Теперь твой номер сохранён. Повторно получать его нельзя.",
+            reply_markup=make_menu(True),
         )
 
     except httpx.HTTPStatusError as error:
@@ -116,13 +204,15 @@ async def country_selected(
             "WolfGram API error: HTTP %s",
             error.response.status_code
         )
-        await query.edit_message_text(
+
+        await query.message.reply_text(
             "⚠️ Не удалось получить номер. Попробуй позже."
         )
 
     except Exception:
-        logger.exception("Could not contact WolfGram API")
-        await query.edit_message_text(
+        logger.exception("Could not issue WolfGram number")
+
+        await query.message.reply_text(
             "⚠️ Сервер временно недоступен. Попробуй позже."
         )
 
@@ -136,16 +226,17 @@ async def handle_menu(
     if message == "📱 Получить номер":
         await get_number(update, context)
 
+    elif message == "📱 Мои номера":
+        await my_numbers(update, context)
+
     elif message == "🛒 Магазин":
         await update.message.reply_text(
             "🛒 Магазин WolfGram скоро откроется!",
-            reply_markup=MENU,
         )
 
     elif message == "⚙️ Настройки":
         await update.message.reply_text(
             "⚙️ Настройки WolfGram скоро появятся.",
-            reply_markup=MENU,
         )
 
 
@@ -174,12 +265,14 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("myid", myid))
+
     app.add_handler(
         CallbackQueryHandler(
             country_selected,
             pattern=r"^country:\+(7|380)$"
         )
     )
+
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
