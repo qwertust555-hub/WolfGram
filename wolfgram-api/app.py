@@ -4,6 +4,9 @@ import hmac
 import hashlib
 import secrets
 import logging
+import json
+import urllib.request
+import urllib.error
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Header
@@ -15,11 +18,17 @@ logger = logging.getLogger("wolfgram")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 INTERNAL_SECRET = os.getenv("WOLFGRAM_INTERNAL_SECRET")
+BOT_TOKEN = os.getenv("WOLFGRAM_BOT_TOKEN")
+
+OTP_LIFETIME_MINUTES = 5
+OTP_MAX_ATTEMPTS = 5
+OTP_COOLDOWN_SECONDS = 60
+SESSION_LIFETIME_DAYS = 30
 
 app = FastAPI(
     title="WolfGram API",
     description="WolfGram backend",
-    version="3.0.0",
+    version="4.0.0",
 )
 
 
@@ -61,6 +70,26 @@ def create_tables():
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS wolfgram_otp (
+                phone VARCHAR(40) PRIMARY KEY,
+                code_hash VARCHAR(64) NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS wolfgram_sessions (
+                id BIGSERIAL PRIMARY KEY,
+                phone VARCHAR(40) NOT NULL,
+                token_hash VARCHAR(64) UNIQUE NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL
+            )
+        """)
+
 
 @app.on_event("startup")
 def startup():
@@ -77,11 +106,55 @@ class NumberRequest(BaseModel):
     country: str
 
 
+class LoginRequest(BaseModel):
+    phone: str
+
+
+class VerifyCodeRequest(BaseModel):
+    phone: str
+    code: str
+
+
+def send_telegram_message(telegram_id, message):
+    if not BOT_TOKEN:
+        raise RuntimeError("WOLFGRAM_BOT_TOKEN is not configured")
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
+    payload = json.dumps({
+        "chat_id": telegram_id,
+        "text": message,
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(request, timeout=15) as response:
+        result = json.loads(response.read().decode("utf-8"))
+
+    if not result.get("ok"):
+        raise RuntimeError("Telegram could not deliver the message")
+
+
+def make_code_hash(phone, code):
+    value = f"{phone}:{code}".encode("utf-8")
+    return hmac.new(
+        INTERNAL_SECRET.encode("utf-8"),
+        value,
+        hashlib.sha256,
+    ).hexdigest()
+
+
 @app.get("/")
 def home():
     return {
         "service": "WolfGram API",
-        "status": "running"
+        "status": "running",
+        "version": "4.0.0",
     }
 
 
@@ -102,27 +175,27 @@ def database_status():
         logger.exception("Database connection failed")
         raise HTTPException(
             status_code=503,
-            detail="Database unavailable"
+            detail="Database unavailable",
         )
 
 
 @app.post("/internal/numbers/issue")
 def issue_number(
     data: NumberRequest,
-    x_wolfgram_secret: str = Header(default="")
+    x_wolfgram_secret: str = Header(default=""),
 ):
     verify_secret(x_wolfgram_secret)
 
     if data.telegram_id <= 0:
         raise HTTPException(
             status_code=400,
-            detail="Invalid Telegram ID"
+            detail="Invalid Telegram ID",
         )
 
     if data.country not in ["+7", "+380"]:
         raise HTTPException(
             status_code=400,
-            detail="Invalid country"
+            detail="Invalid country",
         )
 
     try:
@@ -137,7 +210,7 @@ def issue_number(
                 return {
                     "status": "already_exists",
                     "phone": existing["phone"],
-                    "country": existing["country"]
+                    "country": existing["country"],
                 }
 
             counter = conn.execute("""
@@ -165,7 +238,7 @@ def issue_number(
             """, (
                 phone,
                 data.country,
-                data.telegram_id
+                data.telegram_id,
             )).fetchone()
 
             if not created:
@@ -178,35 +251,34 @@ def issue_number(
                 return {
                     "status": "already_exists",
                     "phone": existing["phone"],
-                    "country": existing["country"]
+                    "country": existing["country"],
                 }
 
         return {
             "status": "created",
             "phone": phone,
-            "country": data.country
+            "country": data.country,
         }
 
     except Exception:
         logger.exception("Could not issue WolfGram number")
         raise HTTPException(
             status_code=503,
-            detail="Could not issue number"
+            detail="Could not issue number",
         )
-
 
 
 @app.get("/internal/numbers/my")
 def my_number(
     telegram_id: int,
-    x_wolfgram_secret: str = Header(default="")
+    x_wolfgram_secret: str = Header(default=""),
 ):
     verify_secret(x_wolfgram_secret)
 
     if telegram_id <= 0:
         raise HTTPException(
             status_code=400,
-            detail="Invalid Telegram ID"
+            detail="Invalid Telegram ID",
         )
 
     try:
@@ -223,14 +295,216 @@ def my_number(
         return {
             "status": "found",
             "phone": result["phone"],
-            "country": result["country"]
+            "country": result["country"],
         }
 
     except Exception:
         logger.exception("Could not retrieve WolfGram number")
         raise HTTPException(
             status_code=503,
-            detail="Database unavailable"
+            detail="Database unavailable",
+        )
+
+
+@app.post("/auth/request-code")
+def request_login_code(data: LoginRequest):
+    phone = data.phone.strip()
+
+    if not phone or len(phone) > 40:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid phone",
+        )
+
+    try:
+        with get_connection() as conn:
+            user = conn.execute("""
+                SELECT telegram_id
+                FROM wolfgram_numbers
+                WHERE phone = %s
+            """, (phone,)).fetchone()
+
+            # Не раскрываем, зарегистрирован ли такой номер.
+            if not user or not user["telegram_id"]:
+                return {
+                    "status": "accepted",
+                    "message": "If the account exists, a code will be sent.",
+                }
+
+            recent = conn.execute("""
+                SELECT phone
+                FROM wolfgram_otp
+                WHERE phone = %s
+                  AND sent_at > NOW() - INTERVAL '60 seconds'
+            """, (phone,)).fetchone()
+
+            if recent:
+                return {
+                    "status": "accepted",
+                    "message": "If the account exists, a code will be sent.",
+                }
+
+            code = f"{secrets.randbelow(1000000):06d}"
+            code_hash = make_code_hash(phone, code)
+
+            conn.execute("""
+                INSERT INTO wolfgram_otp
+                    (phone, code_hash, expires_at, attempts, sent_at)
+                VALUES (
+                    %s,
+                    %s,
+                    NOW() + INTERVAL '5 minutes',
+                    0,
+                    NOW()
+                )
+                ON CONFLICT (phone)
+                DO UPDATE SET
+                    code_hash = EXCLUDED.code_hash,
+                    expires_at = EXCLUDED.expires_at,
+                    attempts = 0,
+                    sent_at = NOW()
+            """, (phone, code_hash))
+
+            telegram_id = user["telegram_id"]
+
+        try:
+            send_telegram_message(
+                telegram_id,
+                "🐺 WolfGram\n\n"
+                f"Твой код входа: {code}\n\n"
+                "Код действует 5 минут.\n"
+                "Никому не сообщай его.",
+            )
+
+        except Exception:
+            logger.exception("Could not deliver login code")
+
+            with get_connection() as conn:
+                conn.execute("""
+                    DELETE FROM wolfgram_otp
+                    WHERE phone = %s AND code_hash = %s
+                """, (phone, code_hash))
+
+        return {
+            "status": "accepted",
+            "message": "If the account exists, a code will be sent.",
+        }
+
+    except Exception:
+        logger.exception("Login code request failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not process login request",
+        )
+
+
+@app.post("/auth/verify-code")
+def verify_login_code(data: VerifyCodeRequest):
+    phone = data.phone.strip()
+    code = data.code.strip()
+
+    if not phone or len(phone) > 40:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid phone",
+        )
+
+    if len(code) != 6 or not code.isdigit():
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid code",
+        )
+
+    try:
+        with get_connection() as conn:
+            challenge = conn.execute("""
+                SELECT code_hash, expires_at, attempts
+                FROM wolfgram_otp
+                WHERE phone = %s
+                FOR UPDATE
+            """, (phone,)).fetchone()
+
+            if not challenge:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code",
+                )
+
+            if challenge["expires_at"] <= conn.execute(
+                "SELECT NOW() AS current_time"
+            ).fetchone()["current_time"]:
+                conn.execute("""
+                    DELETE FROM wolfgram_otp
+                    WHERE phone = %s
+                """, (phone,))
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code",
+                )
+
+            if challenge["attempts"] >= OTP_MAX_ATTEMPTS:
+                conn.execute("""
+                    DELETE FROM wolfgram_otp
+                    WHERE phone = %s
+                """, (phone,))
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Too many attempts",
+                )
+
+            expected_hash = make_code_hash(phone, code)
+
+            if not hmac.compare_digest(
+                challenge["code_hash"],
+                expected_hash,
+            ):
+                conn.execute("""
+                    UPDATE wolfgram_otp
+                    SET attempts = attempts + 1
+                    WHERE phone = %s
+                """, (phone,))
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code",
+                )
+
+            conn.execute("""
+                DELETE FROM wolfgram_otp
+                WHERE phone = %s
+            """, (phone,))
+
+            session_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(
+                session_token.encode("utf-8")
+            ).hexdigest()
+
+            conn.execute("""
+                INSERT INTO wolfgram_sessions
+                    (phone, token_hash, expires_at)
+                VALUES (
+                    %s,
+                    %s,
+                    NOW() + INTERVAL '30 days'
+                )
+            """, (phone, token_hash))
+
+        return {
+            "status": "authenticated",
+            "session_token": session_token,
+            "expires_in": SESSION_LIFETIME_DAYS * 24 * 60 * 60,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Code verification failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not verify code",
         )
 
 
@@ -249,5 +523,5 @@ def numbers_count():
         logger.exception("Could not count numbers")
         raise HTTPException(
             status_code=503,
-            detail="Database unavailable"
+            detail="Database unavailable",
         )
