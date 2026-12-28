@@ -187,7 +187,7 @@ def issue_number(
     verify_secret(x_wolfgram_secret)
 
     if data.telegram_id <= 0:
-        raise HTTPException(
+                raise HTTPException(
             status_code=400,
             detail="Invalid Telegram ID",
         )
@@ -198,7 +198,7 @@ def issue_number(
             detail="Invalid country",
         )
 
-        try:
+    try:
         with get_connection() as conn:
             existing = conn.execute("""
                 SELECT phone, country
@@ -268,6 +268,8 @@ def issue_number(
             status_code=503,
             detail="Could not issue number",
         )
+
+
 @app.get("/internal/numbers/my")
 def my_number(
     telegram_id: int,
