@@ -198,7 +198,7 @@ def issue_number(
             detail="Invalid country",
         )
 
-    try:
+        try:
         with get_connection() as conn:
             existing = conn.execute("""
                 SELECT phone, country
@@ -224,9 +224,11 @@ def issue_number(
                 RETURNING current_number
             """, (data.country,)).fetchone()
 
+            digits_count = 9 if data.country == "+380" else 10
+
             phone = (
-                f"{data.country}-WG-"
-                f"{counter['current_number']:08d}"
+                f"{data.country}"
+                f"{counter['current_number']:0{digits_count}d}"
             )
 
             created = conn.execute("""
@@ -266,8 +268,6 @@ def issue_number(
             status_code=503,
             detail="Could not issue number",
         )
-
-
 @app.get("/internal/numbers/my")
 def my_number(
     telegram_id: int,
