@@ -328,41 +328,42 @@ def request_login_code(data: LoginRequest):
 
             # Не раскрываем, зарегистрирован ли такой номер.
             if not user or not user["telegram_id"]:
-                return {
-                    "status": "accepted",
-                    "message": "If the account exists, a code will be sent.",
-                }
+    return {
+        "status": "accepted",
+        "message": "If the account exists, a code will be sent.",
+    }
 
-            recent = conn.execute("""
-                SELECT phone
-                FROM wolfgram_otp
-                WHERE phone = %s
-                  AND sent_at > NOW() - INTERVAL '60 seconds'
-            """, (phone,)).fetchone()
+recent = conn.execute("""
+    SELECT phone
+    FROM wolfgram_otp
+    WHERE phone = %s
+      AND sent_at > NOW() - INTERVAL '60 seconds'
+""", (phone,)).fetchone()
 
-            if recent:
-                return {
-                    "status": "accepted",
-                    "message": "If the account exists, a code will be sent.",
-                }
+if recent:
+    return {
+        "status": "accepted",
+        "message": "If the account exists, a code will be sent.",
+    }
 
-            code = f"{secrets.randbelow(1000000):06d}"
-                        code_hash = make_code_hash(phone, code)
+code = f"{secrets.randbelow(1000000):06d}"
+code_hash = make_code_hash(phone, code)
 
-            conn.execute("""
-                INSERT INTO wolfgram_otp
-                    (phone, code_hash, expires_at, attempts, sent_at)
-                VALUES (
-                    %s,
-                    %s,
-                    NOW() + INTERVAL '5 minutes',
-                    0,
-                    NOW()
-                )
-                ON CONFLICT (phone)
-                DO UPDATE SET
-                    code_hash = EXCLUDED.code_hash,
-                    expires_at = EXCLUDED.expires_at,
+conn.execute("""
+    INSERT INTO wolfgram_otp
+        (phone, code_hash, expires_at, attempts, sent_at)
+    VALUES (
+        %s,
+        %s,
+        NOW() + INTERVAL '5 minutes',
+        0,
+        NOW()
+    )
+    ON CONFLICT (phone)
+    DO UPDATE SET
+        code_hash = EXCLUDED.code_hash,
+        expires_at = EXCLUDED.expires_at,
+""", (phone, code_hash))
                     attempts = 0,
                     sent_at = NOW()
             """, (phone, code_hash))
