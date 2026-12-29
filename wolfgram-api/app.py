@@ -373,6 +373,109 @@ def request_login_code(data: LoginRequest):
             send_telegram_message(
                 telegram_id,
                 f"🐺 WolfGram\n\nТвой код входа: {code}\n\nКод действует 5 минут."
+@app.get("/internal/numbers/my")
+def my_number(
+    telegram_id: int,
+    x_wolfgram_secret: str = Header(default=""),
+):
+    verify_secret(x_wolfgram_secret)
+
+    if telegram_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Telegram ID",
+        )
+
+    try:
+        with get_connection() as conn:
+            result = conn.execute("""
+                SELECT phone, country
+                FROM wolfgram_numbers
+                WHERE telegram_id = %s
+            """, (telegram_id,)).fetchone()
+
+        if not result:
+            return {"status": "not_found"}
+
+        return {
+            "status": "found",
+            "phone": result["phone"],
+            "country": result["country"],
+        }
+
+    except Exception:
+        logger.exception("Could not retrieve WolfGram number")
+        raise HTTPException(
+            status_code=503,
+            detail="Database unavailable",
+        )
+
+
+@app.post("/auth/request-code")
+def request_login_code(data: LoginRequest):
+    phone = data.phone.strip()
+
+    if not phone or len(phone) > 40:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid phone",
+        )
+
+    try:
+        with get_connection() as conn:
+            user = conn.execute("""
+                SELECT telegram_id
+                FROM wolfgram_numbers
+                WHERE phone = %s
+            """, (phone,)).fetchone()
+
+            # Не раскрываем, зарегистрирован ли такой номер.
+            if not user or not user["telegram_id"]:
+                return {
+                    "status": "accepted",
+                    "message": "If the account exists, a code will be sent.",
+                }
+
+            recent = conn.execute("""
+                SELECT phone
+                FROM wolfgram_otp
+                WHERE phone = %s
+                  AND sent_at > NOW() - INTERVAL '60 seconds'
+            """, (phone,)).fetchone()
+
+            if recent:
+                return {
+                    "status": "accepted",
+                    "message": "If the account exists, a code will be sent.",
+                }
+
+            code = f"{secrets.randbelow(1000000):06d}"
+            code_hash = make_code_hash(phone, code)
+
+            conn.execute("""
+                INSERT INTO wolfgram_otp
+                    (phone, code_hash, expires_at, attempts, sent_at)
+                VALUES (
+                    %s,
+                    %s,
+                    NOW() + INTERVAL '5 minutes',
+                    0,
+                    NOW()
+                )
+                ON CONFLICT (phone)
+                DO UPDATE SET
+                    code_hash = EXCLUDED.code_hash,
+                    expires_at = EXCLUDED.expires_at,
+                    attempts = 0,
+                    sent_at = NOW()
+            """, (phone, code_hash))
+
+            telegram_id = user["telegram_id"]
+
+        try:
+            send_telegram_message(
+                telegram_id,
+                f"🐺 WolfGram\n\nТвой код входа: {code}\n\nКод действует 5 минут."
             )
         except Exception:
             logger.exception("Could not send login code")
