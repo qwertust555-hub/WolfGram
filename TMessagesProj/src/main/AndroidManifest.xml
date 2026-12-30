@@ -214,6 +214,11 @@
         </activity-alias>
 
         <activity
+            android:name="org.telegram.ui.WolfGramLoginActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name="org.telegram.ui.LaunchActivity"
             android:theme="@style/Theme.TMessages.Start"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|uiMode|smallestScreenSize|screenLayout"
@@ -326,7 +331,7 @@
             android:allowEmbedded="true"
             android:documentLaunchMode="always"
             android:resizeableActivity="true"/>
-        <!-- Development: widget-sandbox's conformance set on the widget renderer, launched by adb.
+	        <!-- Development: widget-sandbox's conformance set on the widget renderer, launched by adb.
              Finishes at once outside internal (DEBUG_PRIVATE_VERSION) builds. Its extras switch the engine's
              isolation off, so only a caller with DUMP may start it: adb's shell has it, no installed app can. -->
         <activity
