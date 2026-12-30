@@ -403,6 +403,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         isActive = true;
+                if (org.telegram.messenger.WolfGramAuth.getSessionToken(this) == null) {
+            Intent loginIntent = new Intent(this, WolfGramLoginActivity.class);
+            startActivity(loginIntent);
+            finish();
+            return;
+                }
         activeInstanceCount++;
         if (BuildVars.DEBUG_VERSION) {
             StrictMode.setVmPolicy(new StrictMode.VmPolicy.Builder(StrictMode.getVmPolicy())
