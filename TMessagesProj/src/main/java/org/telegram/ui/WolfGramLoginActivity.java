@@ -136,7 +136,10 @@ public class WolfGramLoginActivity extends Activity {
                     status.setText("Вход выполнен!");
                     action.setText("Продолжить");
                     action.setEnabled(true);
-                    action.setOnClickListener(v -> finish());
+                    action.setOnClickListener(v -> {
+    startActivity(new Intent(WolfGramLoginActivity.this, LaunchActivity.class));
+    finish();
+});
                 }
 
                 @Override
